@@ -5,16 +5,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ollama
+import chromadb
 from dotenv import load_dotenv
 
-from indexer import index_project, index_uploaded_files
+from gemini_client import generate_text
+from indexer import CHROMA_PERSIST_DIR, index_project, index_uploaded_files
 from viva import reset_viva_history
 
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
 SESSIONS_DIR = Path(__file__).parent / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -60,11 +59,12 @@ def start_session(
     project_path: Optional[str] = None,
     project_name: Optional[str] = None,
     files: Optional[List[Dict[str, str]]] = None,
+    collection_name: Optional[str] = None,
     re_index: bool = True,
 ) -> Dict[str, Any]:
     """
-    Create a new viva session (UUID), index the project via Tree-sitter + ChromaDB,
-    and store initial session state in memory.
+    Create a new viva session (UUID), index the project via Tree-sitter + ChromaDB
+    (or attach to an existing indexed ChromaDB collection), and store initial session state.
     """
     session_id = str(uuid.uuid4())[:12]
 
@@ -82,8 +82,27 @@ def start_session(
             session_id=session_id,
             re_index=re_index,
         )
+    elif collection_name:
+        chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        col = chroma_client.get_collection(name=collection_name)
+        metas = col.get(include=["metadatas"]).get("metadatas") or []
+        files_set = {m.get("file_path") for m in metas if m and m.get("file_path")}
+        langs: Dict[str, int] = {}
+        for m in metas:
+            if m and m.get("language"):
+                lang = m["language"]
+                langs[lang] = langs.get(lang, 0) + 1
+        meta_label = (col.metadata or {}).get("project_path") or project_name or collection_name
+        index_result = {
+            "project_path": meta_label,
+            "collection_name": collection_name,
+            "total_files": len(files_set),
+            "chunks_indexed": col.count(),
+            "languages": langs,
+            "time_taken_sec": 0.0,
+        }
     else:
-        raise ValueError("Provide either `project_path` or `files` to start a session.")
+        raise ValueError("Provide `project_path`, `files`, or `collection_name` to start a session.")
 
     session_data = {
         "session_id": session_id,
@@ -144,7 +163,7 @@ def record_answer(session_id: str, evaluation: Dict[str, Any], student_answer: s
 
 
 def _generate_recommendation(qa_history: List[Dict[str, Any]], stats: Dict[str, Any]) -> str:
-    """Use Qwen3:8b to write a concise overall recommendation for the viva report."""
+    """Use Google Gemini to write a concise overall recommendation for the viva report."""
     if not qa_history:
         return "No questions were answered during this session. Complete at least one question to receive personalized feedback."
 
@@ -160,17 +179,10 @@ def _generate_recommendation(qa_history: List[Dict[str, Any]], stats: Dict[str, 
     )
 
     try:
-        client = ollama.Client(host=OLLAMA_BASE_URL)
-        resp = client.chat(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": "You are a helpful technical viva examiner writing a brief final report."},
-                {"role": "user", "content": prompt},
-            ],
-            stream=False,
+        text = generate_text(
+            "You are a helpful technical viva examiner writing a brief final report.",
+            prompt,
         )
-        msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
-        text = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")).strip()
         if text:
             return text
     except Exception:
@@ -181,6 +193,45 @@ def _generate_recommendation(qa_history: List[Dict[str, Any]], stats: Dict[str, 
     return "Focus on explaining the purpose and data flow of core functions and state helpers in your project."
 
 
+def _generate_learning_recommendations(qa_history: List[Dict[str, Any]], stats: Dict[str, Any]) -> List[str]:
+    """Generate actionable, topic-specific study recommendations from actual weak topics."""
+    weak_topics = stats.get("weak_topics", [])
+    if not qa_history or not weak_topics:
+        return []
+
+    weak_details = [
+        f"- {q.get('file_path', 'unknown')} ({q.get('symbol_name', 'symbol')}): "
+        f"score {q.get('score', 0)}/10 — {q.get('feedback', '')}"
+        for q in qa_history
+        if q.get("score", 0) < 7
+    ]
+    prompt = (
+        "Based on these weak viva results from a student's project, write 2 to 4 concise, "
+        "actionable study recommendations referencing the exact files/symbols. "
+        "Return ONLY a JSON array of strings.\n\n"
+        + "\n".join(weak_details)
+    )
+
+    try:
+        raw = generate_text(
+            "You are a helpful technical mentor. Output only a JSON array of strings.",
+            prompt,
+            json_mode=True,
+        )
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            items = [str(x).strip() for x in parsed if str(x).strip()]
+            if items:
+                return items[:4]
+    except Exception:
+        pass
+
+    return [
+        f"Review `{topic}`: trace its inputs, state changes, and edge-case handling."
+        for topic in weak_topics[:4]
+    ]
+
+
 def end_session(session_id: str) -> Dict[str, Any]:
     """
     Finalize a viva session, generate the summary report,
@@ -189,6 +240,7 @@ def end_session(session_id: str) -> Dict[str, Any]:
     session = get_session(session_id)
     stats = _compute_stats(session.get("qa_history", []))
     recommendation = _generate_recommendation(session.get("qa_history", []), stats)
+    learning_recommendations = _generate_learning_recommendations(session.get("qa_history", []), stats)
 
     report = {
         "total_questions": stats["total_questions"],
@@ -196,6 +248,7 @@ def end_session(session_id: str) -> Dict[str, Any]:
         "strong_topics": stats["strong_topics"],
         "weak_topics": stats["weak_topics"],
         "recommendation": recommendation,
+        "learning_recommendations": learning_recommendations,
     }
 
     session["status"] = "ended"
@@ -217,14 +270,20 @@ def list_saved_sessions() -> List[Dict[str, Any]]:
     for fpath in sorted(SESSIONS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             data = json.loads(fpath.read_text(encoding="utf-8"))
+            report = data.get("report") or {}
             items.append({
                 "session_id": data.get("session_id"),
                 "project_path": data.get("project_path"),
+                "collection_name": data.get("collection_name"),
                 "status": data.get("status"),
                 "started_at": data.get("started_at"),
                 "ended_at": data.get("ended_at"),
                 "average_score": data.get("average_score", 0.0),
                 "total_questions": len(data.get("qa_history", [])),
+                "strong_topics": report.get("strong_topics", []),
+                "weak_topics": report.get("weak_topics", []),
+                "recommendation": report.get("recommendation", ""),
+                "learning_recommendations": report.get("learning_recommendations", []),
             })
         except Exception:
             continue

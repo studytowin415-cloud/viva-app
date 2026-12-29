@@ -3,17 +3,18 @@ import os
 import random
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import chromadb
-import ollama
 from dotenv import load_dotenv
+
+from gemini_client import generate_text
+from rag import retrieve
 
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", str(Path(__file__).parent / "chroma_db"))
 
 # In-memory tracking of asked chunk IDs per session (so chunks aren't repeated)
 _ASKED_CHUNKS: Dict[str, Set[str]] = {}
@@ -81,21 +82,80 @@ def _pick_chunk(collection_name: str, session_key: str) -> Dict[str, Any]:
     return chosen
 
 
+def _pick_targeted_chunk(collection_name: str, focus_topic: str) -> Optional[Dict[str, Any]]:
+    """Use RAG to retrieve the most relevant code chunk for a weak topic."""
+    hits = retrieve(query=focus_topic, collection_name=collection_name, top_k=3)
+    if not hits:
+        return None
+    chosen = random.choice(hits)
+    return {
+        "id": f"rag:{chosen['file_path']}:{chosen['name']}:{chosen['start_line']}",
+        "code": chosen["text"],
+        "file_path": chosen["file_path"],
+        "language": chosen["language"],
+        "chunk_type": chosen["chunk_type"],
+        "name": chosen["name"],
+        "start_line": chosen["start_line"],
+        "end_line": chosen["end_line"],
+    }
+
+
+def list_collection_topics(collection_name: str) -> List[Dict[str, Any]]:
+    """Return distinct project topics (file + symbol) from a ChromaDB collection."""
+    chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+    collection = chroma_client.get_collection(name=collection_name)
+    data = collection.get(include=["metadatas"])
+    metas: List[Dict[str, Any]] = data.get("metadatas", []) or []
+
+    seen = set()
+    topics: List[Dict[str, Any]] = []
+    for meta in metas:
+        if not meta:
+            continue
+        file_path = meta.get("file_path", "unknown")
+        name = meta.get("name", "unknown")
+        chunk_type = meta.get("chunk_type", "module")
+        language = meta.get("language", "text")
+        if chunk_type == "import":
+            continue
+        label = f"{file_path} ({name})"
+        if label in seen:
+            continue
+        seen.add(label)
+        topics.append({
+            "label": label,
+            "file_path": file_path,
+            "symbol_name": name,
+            "chunk_type": chunk_type,
+            "language": language,
+        })
+    return topics
+
+
 def generate_question(
     collection_name: str,
     session_id: Optional[str] = None,
+    focus_topic: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    question_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Select an unasked code chunk from ChromaDB and ask Qwen3:8b
-    to generate one targeted viva question about it.
+    Select an unasked code chunk from ChromaDB (or target `focus_topic` via RAG)
+    and ask Google Gemini to generate one targeted viva question about it.
     """
     session_key = session_id or collection_name
-    chunk = _pick_chunk(collection_name, session_key)
+    chunk = _pick_targeted_chunk(collection_name, focus_topic) if focus_topic else None
+    if chunk is None:
+        chunk = _pick_chunk(collection_name, session_key)
+
+    diff_line = f"Target difficulty level: {difficulty}. " if difficulty else ""
+    type_line = f"Question focus style: {question_type}. " if question_type else ""
 
     system_prompt = (
         "You are a strict but fair technical viva examiner. "
         "Given a code snippet from a student's project, generate ONE clear, specific viva question "
         "that tests whether the student truly understands how and why their code works. "
+        f"{diff_line}{type_line}"
         "Reference the file path and function/class name naturally. "
         "Output ONLY the question text—no preamble, no answer, and no numbering."
     )
@@ -107,20 +167,7 @@ def generate_question(
         "Generate one viva question about this code:"
     )
 
-    ollama_client = ollama.Client(host=OLLAMA_BASE_URL)
-    resp = ollama_client.chat(
-        model=LLM_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        stream=False,
-    )
-
-    msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
-    question_text = (
-        msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-    ).strip()
+    question_text = generate_text(system_prompt, user_prompt)
 
     question_id = str(uuid.uuid4())[:8]
     record = {
@@ -128,6 +175,8 @@ def generate_question(
         "session_id": session_key,
         "collection_name": collection_name,
         "question": question_text,
+        "difficulty": difficulty or "Medium",
+        "question_type": question_type or "Mixed",
         "chunk": chunk,
     }
     _QUESTION_STORE[question_id] = record
@@ -188,7 +237,7 @@ def evaluate_answer(
     symbol_name: str = "",
 ) -> Dict[str, Any]:
     """
-    Evaluate a student's answer against the original code chunk using Qwen3:8b.
+    Evaluate a student's answer against the original code chunk using Google Gemini.
     Can look up question & code_chunk automatically via question_id if stored.
     """
     if question_id and question_id in _QUESTION_STORE:
@@ -221,19 +270,7 @@ def evaluate_answer(
         f"Student's Answer: {student_answer or '(no answer provided)'}"
     )
 
-    ollama_client = ollama.Client(host=OLLAMA_BASE_URL)
-    resp = ollama_client.chat(
-        model=LLM_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        format="json",
-        stream=False,
-    )
-
-    msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
-    raw = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+    raw = generate_text(system_prompt, user_prompt, json_mode=True)
 
     result = _parse_evaluation_json(raw)
     result["question_id"] = question_id

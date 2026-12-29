@@ -271,3 +271,90 @@
   color: #b5b5b5;
   line-height: 1.5;
 }
+
+.topic-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.practice-topic-btn,
+.practice-next-btn,
+.practice-submit-btn {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.practice-topic-btn:hover:not(:disabled),
+.practice-next-btn:hover:not(:disabled),
+.practice-submit-btn:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.practice-topic-btn:disabled,
+.practice-next-btn:disabled,
+.practice-submit-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.learning-rec-list {
+  margin: 0 0 12px 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.learning-rec-item {
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.practice-card {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.practice-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.practice-textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.practice-submit-btn {
+  align-self: flex-end;
+  padding: 6px 14px;
+}
+
+.practice-error {
+  color: #ef4444;
+  font-size: 13px;
+}
+
+.practice-eval {
+  margin-top: 10px;
+}

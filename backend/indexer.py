@@ -6,15 +6,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import chromadb
-import ollama
 from dotenv import load_dotenv
 from tree_sitter_language_pack import get_parser
 
+from gemini_client import embed_texts
+
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", str(Path(__file__).parent / "chroma_db"))
 
 IGNORED_DIRS = {
     "node_modules",
@@ -292,7 +291,7 @@ def _store_chunks_in_chromadb(
     project_label: str,
     re_index: bool = True,
 ) -> int:
-    """Embed chunks with nomic-embed-text and upsert into ChromaDB."""
+    """Embed chunks with Gemini embeddings and upsert into ChromaDB."""
     chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
 
     if re_index:
@@ -306,7 +305,6 @@ def _store_chunks_in_chromadb(
         metadata={"project_path": project_label},
     )
 
-    ollama_client = ollama.Client(host=OLLAMA_BASE_URL)
     batch_size = 24
     indexed_count = 0
 
@@ -316,8 +314,7 @@ def _store_chunks_in_chromadb(
             f"File: {c['file_path']} | {c['chunk_type']}: {c['name']}\n{c['text']}"
             for c in batch
         ]
-        embed_resp = ollama_client.embed(model=EMBED_MODEL, input=embed_inputs)
-        embeddings = embed_resp["embeddings"] if isinstance(embed_resp, dict) else embed_resp.embeddings
+        embeddings = embed_texts(embed_inputs)
 
         ids = [f"chunk_{i + idx}" for idx in range(len(batch))]
         documents = [c["text"] for c in batch]
@@ -353,7 +350,7 @@ def index_project(
     Full Phase 2 pipeline from a local folder path:
     1. Walk project directory
     2. Parse each file with Tree-sitter into structured chunks
-    3. Embed chunks with nomic-embed-text via Ollama
+    3. Embed chunks with Gemini embeddings
     4. Store vectors + code + metadata in ChromaDB
     """
     t0 = time.time()

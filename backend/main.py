@@ -9,40 +9,34 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import chromadb
-import ollama
 
+from gemini_client import GEMINI_EMBED_MODEL, GEMINI_MODEL, get_gemini_api_key
 from indexer import CHROMA_PERSIST_DIR, index_project, index_uploaded_files
 from rag import ask_llm, build_prompt, resolve_collection_name, retrieve, stream_llm
 from session import end_session, get_session, list_saved_sessions, record_answer, start_session
-from viva import evaluate_answer, generate_question, reset_viva_history
+from viva import evaluate_answer, generate_question, list_collection_topics, reset_viva_history
 
 # Load environment variables
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
-EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
-
 app = FastAPI(
     title="Viva Simulator Backend",
-    description="RAG-powered Viva Simulator using Tree-sitter, ChromaDB, and Ollama",
+    description="RAG-powered Viva Simulator using Tree-sitter, ChromaDB, and Google Gemini",
     version="0.2.0"
 )
 
-# Enable CORS for React frontend (Vite defaults to port 5173)
+# Enable CORS for React frontend (any localhost / 127.0.0.1 Vite port)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ],
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Initialize Ollama client
-client = ollama.Client(host=OLLAMA_BASE_URL)
 
 
 class IndexPathRequest(BaseModel):
@@ -86,6 +80,7 @@ class StartSessionRequest(BaseModel):
     project_path: Optional[str] = None
     project_name: Optional[str] = None
     files: Optional[List[UploadedFileItem]] = None
+    collection_name: Optional[str] = None
     re_index: bool = True
 
 
@@ -105,50 +100,45 @@ def read_root():
 @app.get("/health")
 def health_check():
     """
-    Checks backend status and verifies connection to local Ollama instance.
+    Checks backend status and verifies that GEMINI_API_KEY is configured.
     """
-    try:
-        models_response = client.list()
-        models_list = []
-        if hasattr(models_response, 'models'):
-            models_list = [m.model for m in models_response.models]
-        elif isinstance(models_response, dict) and "models" in models_response:
-            models_list = [m.get("name") or m.get("model") for m in models_response["models"]]
-
-        has_llm = any(LLM_MODEL in m for m in models_list)
-        has_embed = any(EMBED_MODEL in m for m in models_list)
-
+    has_key = bool(get_gemini_api_key())
+    if has_key:
         return {
             "status": "online",
-            "ollama": {
+            "gemini": {
                 "connected": True,
-                "host": OLLAMA_BASE_URL,
-                "available_models": models_list,
                 "target_llm": {
-                    "name": LLM_MODEL,
-                    "ready": has_llm
+                    "name": GEMINI_MODEL,
+                    "ready": True,
                 },
                 "target_embed": {
-                    "name": EMBED_MODEL,
-                    "ready": has_embed
-                }
-            }
+                    "name": GEMINI_EMBED_MODEL,
+                    "ready": True,
+                },
+            },
         }
-    except Exception as e:
-        return {
-            "status": "degraded",
-            "ollama": {
-                "connected": False,
-                "host": OLLAMA_BASE_URL,
-                "error": str(e)
-            }
-        }
+    return {
+        "status": "degraded",
+        "gemini": {
+            "connected": False,
+            "error": "GEMINI_API_KEY is not set in backend/.env",
+            "target_llm": {
+                "name": GEMINI_MODEL,
+                "ready": False,
+            },
+            "target_embed": {
+                "name": GEMINI_EMBED_MODEL,
+                "ready": False,
+            },
+        },
+    }
 
 
 @app.post("/index")
 def index_folder_endpoint(req: IndexPathRequest):
     """
-    Parse a local project folder with Tree-sitter, embed chunks with nomic-embed-text,
+    Parse a local project folder with Tree-sitter, embed chunks with Gemini embeddings,
     and store them in ChromaDB.
     """
     try:
@@ -168,7 +158,7 @@ def index_folder_endpoint(req: IndexPathRequest):
 def index_uploaded_files_endpoint(req: IndexFilesRequest):
     """
     Parse files uploaded from the React frontend with Tree-sitter,
-    embed with nomic-embed-text, and store in ChromaDB.
+    embed with Gemini embeddings, and store in ChromaDB.
     """
     try:
         file_dicts = [{"path": f.path, "content": f.content} for f in req.files]
@@ -192,12 +182,38 @@ def list_collections():
     for c in cols:
         name = c.name if hasattr(c, "name") else str(c)
         col_obj = chroma_client.get_collection(name=name)
+        metas = col_obj.get(include=["metadatas"]).get("metadatas") or []
+        files_set = {m.get("file_path") for m in metas if m and m.get("file_path")}
+        langs = sorted({m.get("language") for m in metas if m and m.get("language")})
         result.append({
             "name": name,
             "count": col_obj.count(),
+            "files_count": len(files_set),
+            "languages": langs,
             "metadata": col_obj.metadata,
         })
     return {"collections": result}
+
+
+@app.get("/collections/{collection_name}/topics")
+def collection_topics_endpoint(collection_name: str):
+    """List distinct topics (file + symbol) indexed in a ChromaDB collection."""
+    try:
+        return {"collection_name": collection_name, "topics": list_collection_topics(collection_name)}
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Failed to load topics: {str(e)}")
+
+
+@app.delete("/collections/{collection_name}")
+def delete_collection_endpoint(collection_name: str):
+    """Delete an indexed ChromaDB collection from disk."""
+    try:
+        chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        chroma_client.delete_collection(name=collection_name)
+        reset_viva_history(collection_name)
+        return {"status": "deleted", "collection_name": collection_name}
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Collection not found: {str(e)}")
 
 
 @app.post("/retrieve")
@@ -225,9 +241,9 @@ def retrieve_chunks_endpoint(req: AskRequest):
 def ask_endpoint(req: AskRequest):
     """
     RAG pipeline:
-    1. Retrieve top-K code chunks from ChromaDB using nomic-embed-text
+    1. Retrieve top-K code chunks from ChromaDB using Gemini embeddings
     2. Build grounded prompt with exact file paths & line numbers
-    3. Stream (or return) answer from Qwen3:8b via Ollama
+    3. Stream (or return) answer from Google Gemini
     """
     try:
         col_name = resolve_collection_name(
@@ -271,9 +287,13 @@ def viva_question_endpoint(
     collection_name: Optional[str] = None,
     session_id: Optional[str] = None,
     project_path: Optional[str] = None,
+    focus_topic: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    question_type: Optional[str] = None,
 ):
     """
-    Generate a fresh viva question from an unasked code chunk in ChromaDB using Qwen3:8b.
+    Generate a fresh viva question from an unasked code chunk in ChromaDB using Google Gemini.
+    Optionally target a specific weak topic via `focus_topic`, `difficulty`, and `question_type`.
     """
     try:
         col_name = resolve_collection_name(
@@ -281,7 +301,13 @@ def viva_question_endpoint(
             session_id=session_id,
             project_path=project_path,
         )
-        return generate_question(collection_name=col_name, session_id=session_id)
+        return generate_question(
+            collection_name=col_name,
+            session_id=session_id,
+            focus_topic=focus_topic,
+            difficulty=difficulty,
+            question_type=question_type,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -291,7 +317,7 @@ def viva_question_endpoint(
 @app.post("/viva/evaluate")
 def viva_evaluate_endpoint(req: EvaluateRequest):
     """
-    Evaluate the student's answer against the code chunk using Qwen3:8b.
+    Evaluate the student's answer against the code chunk using Google Gemini.
     Returns score (0-10), verdict, feedback, and ideal_answer.
     Also records the result into the active session if session_id is present.
     """
@@ -335,6 +361,7 @@ def session_start_endpoint(req: StartSessionRequest):
             project_path=req.project_path,
             project_name=req.project_name,
             files=file_dicts,
+            collection_name=req.collection_name,
             re_index=req.re_index,
         )
     except FileNotFoundError as e:

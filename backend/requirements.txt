@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-ollama
+google-genai
 chromadb
 tree-sitter-language-pack
 python-multipart

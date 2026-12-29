@@ -122,10 +122,11 @@ export async function fetchWorkspaceFile(path) {
   return data.content ?? ''
 }
 
-export async function getVivaQuestion({ sessionId, collectionName }) {
+export async function getVivaQuestion({ sessionId, collectionName, focusTopic }) {
   const params = new URLSearchParams()
   if (sessionId) params.set('session_id', sessionId)
   if (collectionName) params.set('collection_name', collectionName)
+  if (focusTopic) params.set('focus_topic', focusTopic)
 
   const res = await fetch(`${API_BASE}/viva/question?${params.toString()}`)
   if (!res.ok) {
